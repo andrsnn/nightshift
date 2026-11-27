@@ -198,6 +198,19 @@ export const parseArgs = (args: string): Parsed => {
 
 export const minutes = (ms: number): string => `${Math.max(0, Math.round(ms / 60_000))}m`
 
+// Text cut to at most `max` characters at the end of a sentence or line, never in the middle of one.
+// When the first sentence alone is too long, it stops at the end of a word and says so with "...".
+export const clip = (text: string, max: number): string => {
+  const flat = text.trim()
+  if (flat.length <= max) return flat
+  const head = flat.slice(0, max + 1)
+  const last = [...head.matchAll(/[.!?]["'”’)\]]*(?=\s)|(?=\n)/g)].pop()
+  const end = last ? (last.index ?? 0) + last[0].length : 0
+  if (end > 0) return head.slice(0, end).trim()
+
+  return `${flat.slice(0, max - 3).replace(/\s+\S*$/, '')}...`
+}
+
 // ---- Goals: the GOALS block of a status update or STATUS.md ----
 
 export const GOAL_STATES = ['DOING', 'DONE', 'BLOCKED', 'PAUSED', 'DROPPED'] as const
@@ -235,7 +248,7 @@ export const parseGoalsBlock = (
     if (!m) break
     const id = (m[1] ?? '').toUpperCase()
     if (goals.length === 0) isQuoted = /^["“]/.test((m[2] ?? '').trim())
-    goals.push({ id, words: unquote(m[2] ?? '').slice(0, 300), state: (m[3] ?? '').toUpperCase() as GoalState })
+    goals.push({ id, words: clip(unquote(m[2] ?? ''), 300), state: (m[3] ?? '').toUpperCase() as GoalState })
     if ((m[4] ?? '').trim()) notes[id] = m[4] ?? ''
     end = at + 1
   }

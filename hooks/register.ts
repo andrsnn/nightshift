@@ -19,6 +19,7 @@ import {
   RISK_LABELS,
   changeLines,
   checkInDelay,
+  clip,
   diffGoals,
   freshAnswers,
   goalLine,
@@ -240,11 +241,14 @@ export const statusFileList = (text: string): Goal[] | undefined => {
       } else if (mid) {
         state = mid[1] ?? ''
         words = rest.slice(0, mid.index)
+      } else {
+        // A state in capitals later in the line: "... the owner's words'. DOING: a helper ..." or "(DONE, #654)".
+        state = rest.match(new RegExp(`(?:^|[\\s(])(${STATES})(?=[\\s:,;)]|$)`))?.[1] ?? ''
       }
     }
     const held = goals.get(id)
     goals.set(id, {
-      words: held?.words || words.trim().slice(0, 300),
+      words: held?.words || clip(words, 300),
       state: state ? state.toUpperCase() : (held?.state ?? ''),
     })
   }
@@ -268,7 +272,7 @@ export const toolGoals = (input: unknown): Goal[] | undefined => {
     const state = String(row.state ?? '').trim().toUpperCase()
     if (!/^G\d+$/.test(id) || !words || !(GOAL_STATES as readonly string[]).includes(state)) return undefined
     if (goals.some(goal => goal.id === id)) return undefined
-    goals.push({ id, words: words.slice(0, 300), state: state as GoalState })
+    goals.push({ id, words: clip(words, 300), state: state as GoalState })
   }
 
   return goals
@@ -276,10 +280,13 @@ export const toolGoals = (input: unknown): Goal[] | undefined => {
 
 // Text the owner typed, or '' for what only looks like it: wrappers, slash commands, system reminders,
 // compaction summaries, and prompts any plugin sent (nightshift's own included).
+const withoutReminders = (text: string): string => text.replace(/<system-reminder>[\s\S]*?(<\/system-reminder>|$)/g, '').trim()
+const SUMMARY = /^This session is being continued from a previous conversation/i
+
 const ownerText = (text: string): string => {
-  const clean = text.replace(/<system-reminder>[\s\S]*?(<\/system-reminder>|$)/g, '').trim()
+  const clean = withoutReminders(text)
   if (!clean || /^[</]/.test(clean)) return ''
-  if (/^This session is being continued from a previous conversation/i.test(clean)) return ''
+  if (SUMMARY.test(clean)) return ''
   if (/^(Caveat: The messages below|\[Request interrupted)/i.test(clean)) return ''
   if (/plugin sent a message/i.test(clean) || clean.includes(NUDGE_MARK) || clean.includes(CHECK_MARK)) return ''
 
@@ -289,8 +296,14 @@ const ownerText = (text: string): string => {
 const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit'])
 const STATUS_PATH = /(?:^|[\s'"`=>])((?:[A-Za-z]:)?[^\s'"`<>|;&]*STATUS\.md)\b/i
 
+// A shell path as the file tools read it: Git Bash and WSL drive paths ("/h/kit", "/mnt/h/kit") become "H:/kit".
+const drivePath = (path: string): string => path.replace(/^(?:\/mnt)?\/([a-z])(?=\/|$)/i, (_, drive: string) => `${drive.toUpperCase()}:`)
+
+const isAbsolute = (path: string): boolean => /^([A-Za-z]:)?[\\/]/.test(path)
+
 // Where a tool call wrote a STATUS.md, if it did: a file tool's path, or a shell command that names one and writes.
-const statusFileWritten = (use: { tool: string; input: Record<string, unknown> }): string | undefined => {
+// A relative path in a command is read from the last folder the command moved to with cd, else the working folder.
+export const statusFileWritten = (use: { tool: string; input: Record<string, unknown> }, cwd = ''): string | undefined => {
   if (WRITE_TOOLS.has(use.tool)) {
     const path = String(use.input.file_path ?? use.input.notebook_path ?? '')
     return /(^|[\\/])STATUS\.md$/i.test(path) ? path : undefined
@@ -298,8 +311,35 @@ const statusFileWritten = (use: { tool: string; input: Record<string, unknown> }
   if (use.tool !== 'Bash' && use.tool !== 'PowerShell') return undefined
   const command = String(use.input.command ?? '')
   if (!/(>|\btee\b|sed -i|Set-Content|Add-Content|Out-File|writeFile|\.write\()/.test(command)) return undefined
+  const found = command.match(STATUS_PATH)
+  if (!found?.[1]) return undefined
+  const path = drivePath(found[1])
+  if (isAbsolute(path)) return path
+  const cds = [...command.slice(0, found.index).matchAll(/(?:^|[\s;&|(])(?:cd|Set-Location|pushd)\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|)]+))/g)]
+  const last = cds.pop()
+  const dir = drivePath(last ? (last[1] ?? last[2] ?? last[3] ?? '') : '')
+  const base = isAbsolute(dir) ? dir : [cwd, dir].filter(Boolean).join('/')
 
-  return command.match(STATUS_PATH)?.[1]
+  return base ? `${base.replace(/[\\/]+$/, '')}/${path.replace(/^\.[\\/]/, '')}` : path
+}
+
+// What a compaction summary says the session was doing: its "Current Work" section, up to the next numbered
+// heading ("9. Optional Next Step"). '' when it has none.
+export const currentWork = (summary: string): string =>
+  summary.match(/^[ \t]*(?:#+[ \t]*)?(?:\d+\.[ \t]*)?\**Current Work\**:?[ \t]*$([\s\S]*?)(?=^[ \t]*(?:#+[ \t]*)?\d+\.[ \t]+[A-Z][A-Za-z ]{2,40}:?[ \t]*$|^#+[ \t]|(?![\s\S]))/im)?.[1]?.trim() ?? ''
+
+// A goal list as text, at most `max` characters. A list too long loses its oldest goals, whole, never part of one:
+// the newest goals are the current work.
+const listText = (goals: readonly Goal[], from = '', max = 2000): string => {
+  const open = goals.filter(isOpenGoal)
+  let kept = open
+  let text = goalsText(goals, from)
+  while (text.length > max && kept.length > 1) {
+    kept = kept.slice(1)
+    text = `${goalsText(kept, from)}\n(${open.length - kept.length} older open goals left out)`
+  }
+
+  return text
 }
 
 type Row = { role: 'user' | 'assistant'; text: string; toolUses?: readonly { tool: string; input: Record<string, unknown> }[] }
@@ -308,7 +348,9 @@ type Row = { role: 'user' | 'assistant'; text: string; toolUses?: readonly { too
 // 1. the project's STATUS.md, when the session wrote it after its latest status update (or there is no update
 //    and the working folder has one), with DONE and DROPPED goals left out;
 // 2. otherwise the open goals in Claude's latest status update;
-// 3. otherwise the owner's first message.
+// 3. otherwise what the latest compaction summary says the session was doing, with the owner's messages since;
+// 4. otherwise the owner's first message and their latest one.
+// Text is shortened at the end of a sentence, never in the middle of one.
 // Owner messages written after the goal list was made are added (up to the newest 5), and the list is marked
 // as maybe stale, so new asks are never lost.
 // A call to the goals tool is newer than all of these: its list wins until something newer comes along.
@@ -338,7 +380,7 @@ export const goalSource = async (
   let filePath = ''
   all.forEach((row, at) => {
     for (const use of row.toolUses ?? []) {
-      const path = statusFileWritten(use)
+      const path = statusFileWritten(use, cwd)
       if (path) {
         fileAt = at
         filePath = path
@@ -348,27 +390,32 @@ export const goalSource = async (
   if (!filePath && statusAt < 0 && cwd) filePath = `${cwd.replace(/[\\/]$/, '')}/STATUS.md`
 
   const owner = all.map((row, at) => ({ at, text: row.role === 'user' ? ownerText(row.text) : '' })).filter(row => row.text)
-  const since = (at: number): string => {
+  const since = (at: number, lead = 'after that list was made, so it may be stale'): string => {
     const later = owner.filter(row => row.at > at).slice(-5)
     if (later.length === 0) return ''
-    return `\nThe owner wrote after that list was made, so it may be stale:\n${later.map(row => `- ${row.text.slice(0, 300)}`).join('\n')}`
+    return `\nThe owner wrote ${lead}:\n${later.map(row => `- ${clip(row.text, 300)}`).join('\n')}`
   }
 
   if (toolList && toolAt >= statusAt && toolAt >= fileAt) {
-    return { text: `${goalsText(toolList, `the ${GOALS_TOOL} tool`).slice(0, 2000)}${since(toolAt)}`, goals: toolList }
+    return { text: `${listText(toolList, `the ${GOALS_TOOL} tool`)}${since(toolAt)}`, goals: toolList }
   }
   if (filePath && fileAt >= statusAt) {
     const text = await read(filePath)
     const goals = text === undefined ? undefined : statusFileList(text)
-    if (goals) return { text: `${goalsText(goals, filePath).slice(0, 2000)}${since(fileAt)}`, goals }
+    if (goals) return { text: `${listText(goals, filePath)}${since(fileAt)}`, goals }
   }
   const status = all[statusAt]
   const first = owner[0]
   const last = owner.length > 1 ? owner[owner.length - 1] : undefined
-  const fromOwner = !first ? '' : last ? `${first.text.slice(0, 800)}\n(Latest from the owner: ${last.text.slice(0, 600)})` : first.text.slice(0, 800)
+  // A compaction summary is newer than every owner message before it, so its current work wins over the first one.
+  const summaryAt = all.findLastIndex(row => row.role === 'user' && SUMMARY.test(withoutReminders(row.text)))
+  const work = summaryAt < 0 ? '' : currentWork(withoutReminders(all[summaryAt]?.text ?? ''))
+  const fromOwner = work
+    ? `What the session was doing at its last compaction: ${clip(work, 800)}${since(summaryAt, 'since then')}`
+    : !first ? '' : last ? `${clip(first.text, 800)}\n(Latest from the owner: ${clip(last.text, 600)})` : clip(first.text, 800)
   if (status) {
     const goals = parseGoalsBlock(status.text).goals
-    if (goals.length > 0) return { text: `${goalsText(goals).slice(0, 2000)}${since(statusAt)}`, goals }
+    if (goals.length > 0) return { text: `${listText(goals)}${since(statusAt)}`, goals }
     const note = `No goal list: Claude's latest status update has no GOALS block nightshift can read (a line starting with GOALS, then lines like "G1 <the goal> - DOING"). Older lists are not used. Write the GOALS block, or call ${GOALS_TOOL}.`
     return { text: fromOwner ? `${note}\nFrom the owner: ${fromOwner}` : note }
   }
@@ -756,10 +803,12 @@ export const register: Register = (on, options) => {
       }
     }
 
-    // A goal the owner typed is kept; one taken from the conversation is rebuilt, so it follows the latest status.
-    const found = parsed.goal || pilot.isGoalGiven ? undefined : await goalFromConversation($)
-    const goal = parsed.goal || (pilot.isGoalGiven ? pilot.goal : '') || found?.text || pilot.goal
-    const goals = parsed.goal ? undefined : pilot.isGoalGiven ? pilot.goals : (found?.goals ?? pilot.goals)
+    // A goal the owner typed is kept while that run is on; one taken from the conversation is rebuilt, so it follows
+    // the latest status. A goal stored by an earlier run that has ended never wins over the conversation.
+    const keepsGiven = Boolean(pilot.isGoalGiven) && pilot.isOn
+    const found = parsed.goal || keepsGiven ? undefined : await goalFromConversation($)
+    const goal = parsed.goal || (keepsGiven ? pilot.goal : '') || found?.text || pilot.goal
+    const goals = parsed.goal ? undefined : keepsGiven ? pilot.goals : (found?.goals ?? pilot.goals)
     const everyMs = parsed.everyMinutes ? parsed.everyMinutes * 60_000 : everyDefaultMs
     const now = await $.clock.now()
     const hasConversation = (await $.session.messages()).length > 0

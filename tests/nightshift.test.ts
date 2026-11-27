@@ -652,3 +652,92 @@ test('goals tool: makes STATUS.md when there is none, and /nightshift reads the 
   expect(text).toContain('G5 Ship the build')
   expect(text).not.toContain('Nov 8')
 })
+
+// ---- 3. A long session: an old first message, compactions, and newer work ----
+
+// The owner's first message, from days before. It was shown as the goal, cut off in the middle of a sentence.
+const OLD_ASK = [
+  'This is terrible. The menu is horrible and really confusing.',
+  'You always choose to be ultra explicit, like a person who tells a joke and then explains it.',
+  ...Array.from({ length: 12 }, (_, at) => `Point ${at + 1} about the old menu is that it has far too many words on every screen.`),
+].join(' ')
+
+const SUMMARY_TEXT = [
+  'This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.',
+  '',
+  '1. Primary Request and Intent',
+  'Many asks over several days.',
+  '',
+  '8. Current Work',
+  '',
+  'Fixing the phone swipe controls: side swipes jump by mistake. A helper is widening the side swipes.',
+  '',
+  '9. Optional Next Step',
+  '',
+  'Build and upload the release.',
+].join('\n')
+
+// Owner, Nov 27: "/nightshift" showed a message from days before as the goal, cut off mid-sentence, while the
+// session was fixing swipe controls. STATUS.md was written by a shell command after a cd, so it was never read.
+test('goal: a long session uses the STATUS.md a shell command wrote, not the first message', async ($, on) => {
+  const write = {
+    tool_use_id: 'b1',
+    tool: 'Bash',
+    input: { command: `cd /h/kit/game && printf '%s\n' "- G12 owner Nov 25: 'side swipes jump'. DOING: a helper widens the side swipes." >> STATUS.md` },
+  }
+  engineWith(
+    on,
+    [
+      said('user', OLD_ASK),
+      said('assistant', 'Working on the menu.'),
+      said('user', SUMMARY_TEXT),
+      said('user', 'when I swipe right the hero jumps'),
+      said('assistant', 'Noted it in the status file.', [write]),
+      said('user', 'Hello what happened'),
+    ],
+    {
+      'H:/kit/game/STATUS.md': [
+        '# Goals',
+        '- G1 "make the menu clearer" (DONE, #654)',
+        '- G2 "ship the first build" - DONE',
+        "- G12 owner Nov 25: 'side swipes jump'. DOING: a helper widens the side swipes.",
+      ].join('\n'),
+    },
+    'C:/home',
+  )
+  await $.session.start({ cwd: 'C:/home', surface: 'terminal', isInteractive: true })
+  const { text } = await run($, '')
+
+  expect(text).toContain('H:/kit/game/STATUS.md')
+  expect(text).toContain('G12')
+  expect(text).toContain('widens the side swipes')
+  expect(text).toContain('Hello what happened')
+  expect(text).not.toContain('G1 ')
+  expect(text).not.toContain('This is terrible')
+})
+
+test('goal: with no goal list, the latest compaction summary and newer messages win, cut at a sentence end', async ($, on) => {
+  const long = `Swipe up should reach the ledge. ${'The ring should show where the jump lands every time. '.repeat(8)}`
+  engineWith(on, [said('user', OLD_ASK), said('assistant', 'Working on the menu.'), said('user', SUMMARY_TEXT), said('user', long)], {}, 'C:/home')
+  await $.session.start({ cwd: 'C:/home', surface: 'terminal', isInteractive: true })
+  const { text } = await run($, '')
+
+  expect(text).toContain('Fixing the phone swipe controls')
+  expect(text).not.toContain('Build and upload the release')
+  expect(text).toContain('Swipe up should reach the ledge.')
+  expect(text).not.toContain('This is terrible')
+  // Every line ends a sentence: nothing is cut off in the middle.
+  for (const line of text.split('\n').filter(row => row.startsWith('- '))) expect(line).toMatch(/[.!?]$/)
+})
+
+test('goal: a goal typed for an earlier run that ended does not win over the conversation', async ($, on) => {
+  const call = { tool_use_id: 'g2', tool: 'mcp__nightshift__goals', input: { goals: [{ id: 'G9', words: 'Fix the swipe controls', state: 'DOING' }] } }
+  engineWith(on, [said('user', 'make the game'), said('assistant', 'Updating goals.', [call])])
+  await $.session.start({ cwd: 'H:/game', surface: 'terminal', isInteractive: true })
+  await run($, 'redo the old menu')
+  await run($, 'off')
+  const { text } = await run($, '')
+
+  expect(text).toContain('G9 Fix the swipe controls')
+  expect(text).not.toContain('redo the old menu')
+})
